@@ -240,8 +240,11 @@ func (s *scheduler) dispatch(e *edge) {
 						WithField("dest_vertex_digest", dest.edge.Vertex.Digest()).
 						WithField("dest_index", dest.edge.Index).
 						Debug("merging edges")
-					if s.mergeTo(dest, src) {
-						s.ef.setEdge(src.edge, dest)
+					// setEdge records the merge in the solver's graph and refuses it
+					// when a discarded job's states no longer hold either edge. Only
+					// then may mergeTo hand src's requests to dest.
+					if canMerge(dest, src) && s.ef.setEdge(src.edge, dest) {
+						s.mergeTo(dest, src)
 					} else {
 						bklog.G(context.TODO()).
 							WithField("source_edge_vertex_name", src.edge.Vertex.Name()).
@@ -372,11 +375,14 @@ func (s *scheduler) newRequestWithFunc(e *edge, f func(context.Context) (interfa
 	return p.Receiver
 }
 
+// canMerge reports whether src may be merged into target. An edge that ignores
+// the cache is never merged into one that does not.
+func canMerge(target, src *edge) bool {
+	return target.edge.Vertex.Options().IgnoreCache || !src.edge.Vertex.Options().IgnoreCache
+}
+
 // mergeTo merges the state from one edge to another. source edge is discarded.
-func (s *scheduler) mergeTo(target, src *edge) bool {
-	if !target.edge.Vertex.Options().IgnoreCache && src.edge.Vertex.Options().IgnoreCache {
-		return false
-	}
+func (s *scheduler) mergeTo(target, src *edge) {
 	for _, inc := range s.incoming[src] {
 		inc.mu.Lock()
 		inc.Target = target
@@ -411,14 +417,12 @@ func (s *scheduler) mergeTo(target, src *edge) bool {
 	}
 
 	// TODO(tonistiigi): merge cache providers
-
-	return true
 }
 
 // edgeFactory allows access to the edges from a shared graph
 type edgeFactory interface {
 	getEdge(Edge) *edge
-	setEdge(Edge, *edge)
+	setEdge(Edge, *edge) bool
 	hasOwner(Edge, Edge) bool
 }
 
