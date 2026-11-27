@@ -842,13 +842,19 @@ func (e *edge) createInputRequests(desiredState edgeStatusType, f *pipeFactory, 
 		if dep.state < desiredStateDep {
 			addNew := true
 			if dep.req != nil && !dep.req.Status().Completed {
-				if dep.req.Request().(*edgeRequest).desiredState != desiredStateDep {
+				// NewInputRequest answers an input edge it cannot find with a
+				// function request that has no *edgeRequest payload. Leave it to
+				// complete with its error, which fails this edge.
+				depReq, ok := dep.req.Request().(*edgeRequest)
+				if !ok {
+					addNew = false
+				} else if depReq.desiredState != desiredStateDep {
 					if e.debug {
 						bklog.G(context.TODO()).
 							WithField("edge_vertex_name", e.edge.Vertex.Name()).
 							WithField("edge_vertex_digest", e.edge.Vertex.Digest()).
 							WithField("dep_index", dep.index).
-							WithField("dep_req_desired_state", dep.req.Request().(*edgeRequest).desiredState).
+							WithField("dep_req_desired_state", depReq.desiredState).
 							WithField("dep_desired_state", desiredStateDep).
 							WithField("dep_state", dep.state).
 							Debug("cancel input request")
@@ -860,7 +866,7 @@ func (e *edge) createInputRequests(desiredState edgeStatusType, f *pipeFactory, 
 							WithField("edge_vertex_name", e.edge.Vertex.Name()).
 							WithField("edge_vertex_digest", e.edge.Vertex.Digest()).
 							WithField("dep_index", dep.index).
-							WithField("dep_req_desired_state", dep.req.Request().(*edgeRequest).desiredState).
+							WithField("dep_req_desired_state", depReq.desiredState).
 							WithField("dep_desired_state", desiredStateDep).
 							WithField("dep_state", dep.state).
 							Debug("skip input request based on existing request")
