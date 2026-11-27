@@ -12,7 +12,7 @@ import (
 type missingEdgeFactory struct{}
 
 func (missingEdgeFactory) getEdge(Edge) *edge       { return nil }
-func (missingEdgeFactory) setEdge(Edge, *edge)      {}
+func (missingEdgeFactory) setEdge(Edge, *edge) bool { return false }
 func (missingEdgeFactory) hasOwner(Edge, Edge) bool { return false }
 
 func TestCreateInputRequestsWithPendingMissingEdgeRequest(t *testing.T) {

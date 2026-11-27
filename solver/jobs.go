@@ -158,6 +158,21 @@ func (s *state) getEdge(index Index) *edge {
 	return e
 }
 
+// resolvesTo reports whether s resolves e's index to e itself, following merged
+// edges to their owner.
+func (s *state) resolvesTo(e *edge) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.edges[e.edge.Index]
+	if !ok {
+		return false
+	}
+	for cur.owner != nil {
+		cur = cur.owner
+	}
+	return cur == e
+}
+
 func (s *state) setEdge(index Index, targetEdge *edge, targetState *state) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -387,19 +402,35 @@ func (jl *Solver) hasOwner(target Edge, owner Edge) bool {
 	return false
 }
 
-func (jl *Solver) setEdge(e Edge, targetEdge *edge) {
+// setEdge makes targetEdge the owner of e's edge and adds the jobs of e's state
+// to targetEdge's state and its ancestors, so those states live as long as any
+// job that can reach them through the merged edge.
+//
+// It changes nothing and returns false when either state is no longer active,
+// or targetEdge is no longer the edge its state resolves for that index. A
+// discarded job's edges can still be dispatched, gain cache keys and be stored
+// in the index again; a job merged into one would be routed through states
+// that were already deleted. Such a target is dropped from the index.
+//
+// The check and the job bookkeeping happen under the same Solver lock that
+// Job.Discard takes, so a discard cannot delete the target in between.
+func (jl *Solver) setEdge(e Edge, targetEdge *edge) bool {
 	jl.mu.RLock()
 	defer jl.mu.RUnlock()
 
 	st, ok := jl.actives[e.Vertex.Digest()]
 	if !ok {
-		return
+		return false
 	}
 
-	// potentially passing nil targetSt is intentional and handled in st.setEdge
-	targetSt := jl.actives[targetEdge.edge.Vertex.Digest()]
+	targetSt, ok := jl.actives[targetEdge.edge.Vertex.Digest()]
+	if !ok || !targetSt.resolvesTo(targetEdge) {
+		targetEdge.index.Release(targetEdge)
+		return false
+	}
 
 	st.setEdge(e.Index, targetEdge, targetSt)
+	return true
 }
 
 func (jl *Solver) getState(e Edge) *state {
