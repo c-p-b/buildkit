@@ -17,16 +17,14 @@ import (
 //  1. Job B starts first, so B's dep edge is the one in the index.
 //  2. Job A starts. A's dep edge merges into B's. A's top edge waits on its
 //     cache map.
-//  3. A is canceled and discarded while its Build is still waiting. A's
-//     states have no other job, so they are deleted, and A's edges are
-//     released from the index.
-//  4. A's cache map finishes anyway. A's released top edge now has a cache
-//     key and stores itself in the index again.
-//  5. B's top edge gets the same key and merges into A's released edge.
+//  3. A is canceled and discarded while its Build is still waiting.
+//  4. A's cache map finishes anyway, so A's top edge gets a cache key.
+//  5. B's top edge gets the same key.
 //
-// B must still build. Before the fix, A's released edge served B's request
-// and looked up A's deleted dep state: "failed to get edge: inconsistent
-// graph state".
+// B must still build. If A's states were deleted at step 3, A's top edge would
+// store itself in the index again at step 4, and B's top edge would merge into
+// it at step 5 and look up A's deleted dep state: "failed to get edge:
+// inconsistent graph state".
 func TestMergeIntoDiscardedJobEdge(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -91,11 +89,10 @@ func TestMergeIntoDiscardedJobEdge(t *testing.T) {
 	})
 
 	// 3. A ends while its Build still waits, as a solve does when another solve
-	// of the same job fails and ends the session
+	// of the same job fails and ends the session. Its states stay until that
+	// Build returns.
 	cancelA(errors.New("job A canceled"))
 	require.NoError(t, ja.Discard())
-	require.Nil(t, s.getState(Edge{Vertex: topA}), "A's top state outlived A")
-	require.Nil(t, s.getState(Edge{Vertex: depA}), "A's dep state outlived A")
 
 	// 4. A's cache map finishes anyway
 	close(topA.release)
@@ -105,6 +102,8 @@ func TestMergeIntoDiscardedJobEdge(t *testing.T) {
 		return topAEdge.cacheMap != nil
 	})
 	<-doneA
+	require.Nil(t, s.getState(Edge{Vertex: topA}), "A's top state outlived A's last build")
+	require.Nil(t, s.getState(Edge{Vertex: depA}), "A's dep state outlived A's last build")
 
 	// 5. B's top edge gets the same key
 	close(topB.release)
