@@ -720,6 +720,14 @@ func (e *edge) recalcCurrentState() {
 // respondToIncoming responds to all incoming requests. completing or
 // updating them when possible
 func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receiver) (edgeStatusType, bool) {
+	// Requests can be canceled concurrently. Decide on one snapshot so a late
+	// cancel cannot finish the last request while outgoing work is active; it
+	// is handled on the next dispatch.
+	canceled := make([]bool, len(incoming))
+	for i, req := range incoming {
+		canceled[i] = req.Request().Canceled
+	}
+
 	// detect the result state for the requests
 	allIncomingCanComplete := true
 	desiredState := e.state
@@ -728,8 +736,8 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 	// check incoming requests
 	// check if all requests can be either answered or canceled
 	if !e.isComplete() {
-		for _, req := range incoming {
-			if !req.Request().Canceled {
+		for i, req := range incoming {
+			if !canceled[i] {
 				allCanceled = false
 				if r := req.Request().Payload.(*edgeRequest); desiredState < r.desiredState {
 					desiredState = r.desiredState
@@ -758,8 +766,8 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 
 		// can close all but one requests
 		var leaveOpen pipe.Sender
-		for _, req := range incoming {
-			if !req.Request().Canceled {
+		for i, req := range incoming {
+			if !canceled[i] {
 				leaveOpen = req
 				break
 			}
@@ -783,13 +791,13 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 	}
 
 	// update incoming based on current state
-	for _, req := range incoming {
+	for i, req := range incoming {
 		r := req.Request().Payload.(*edgeRequest)
-		if req.Request().Canceled {
+		if canceled[i] {
 			e.finishIncoming(req)
 		} else if !e.hasActiveOutgoing && e.state >= r.desiredState {
 			e.finishIncoming(req)
-		} else if !isEqualState(r.currentState, e.edgeState) && !req.Request().Canceled {
+		} else if !isEqualState(r.currentState, e.edgeState) && !canceled[i] {
 			e.updateIncoming(req)
 		}
 	}
