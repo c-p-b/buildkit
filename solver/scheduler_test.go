@@ -1404,15 +1404,15 @@ func TestMultipleCacheSources(t *testing.T) {
 		}),
 	}
 
-	res, err = j1.Build(ctx, g2)
+	res, err = j2.Build(ctx, g2)
 	require.NoError(t, err)
 	require.Equal(t, unwrap(res), "result2")
 
 	require.Equal(t, int64(2), cacheManager.loadCounter)
 	require.Equal(t, int64(0), cacheManager2.loadCounter)
 
-	require.NoError(t, j1.Discard())
-	j1 = nil
+	require.NoError(t, j2.Discard())
+	j2 = nil
 }
 
 func TestRepeatBuildWithIgnoreCache(t *testing.T) {
