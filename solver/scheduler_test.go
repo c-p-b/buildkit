@@ -28,6 +28,40 @@ func init() {
 	}
 }
 
+// edgeDiagnosticAlias preserves reflection formatting without calling Format again.
+type edgeDiagnosticAlias edge
+
+var diagnosticEdgeFormatCalls int64
+
+func (e *edge) Format(state fmt.State, verb rune) {
+	if e.edge.Vertex.Name() == "format-probe" {
+		atomic.AddInt64(&diagnosticEdgeFormatCalls, 1)
+	}
+	fmt.Fprintf(state, fmt.FormatString(state, verb), (*edgeDiagnosticAlias)(e))
+}
+
+func TestSchedulerGraphFormattingFollowsDebugMode(t *testing.T) {
+	t.Parallel()
+	s := NewSolver(SolverOpt{ResolveOpFunc: testOpResolver})
+	defer s.Close()
+	j, err := s.NewJob("diagnostic-formatting")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, j.Discard()) }()
+
+	v := vtx(vtxOpt{name: "format-probe", value: "result"})
+	before := atomic.LoadInt64(&diagnosticEdgeFormatCalls)
+	v.setupCallCounters()
+	res, err := j.Build(context.Background(), Edge{Vertex: v})
+	require.NoError(t, err)
+	require.Equal(t, "result", unwrap(res))
+	require.Equal(t, int64(1), atomic.LoadInt64(v.execCallCount))
+	if debugScheduler {
+		require.Positive(t, atomic.LoadInt64(&diagnosticEdgeFormatCalls)-before)
+	} else {
+		require.Zero(t, atomic.LoadInt64(&diagnosticEdgeFormatCalls)-before, "normal scheduling must not format the graph")
+	}
+}
+
 func TestSingleLevelActiveGraph(t *testing.T) {
 	t.Parallel()
 	ctx := context.TODO()
@@ -1403,15 +1437,15 @@ func TestMultipleCacheSources(t *testing.T) {
 		}),
 	}
 
-	res, err = j1.Build(ctx, g2)
+	res, err = j2.Build(ctx, g2)
 	require.NoError(t, err)
 	require.Equal(t, unwrap(res), "result2")
 
 	require.Equal(t, int64(2), cacheManager.loadCounter)
 	require.Equal(t, int64(0), cacheManager2.loadCounter)
 
-	require.NoError(t, j1.Discard())
-	j1 = nil
+	require.NoError(t, j2.Discard())
+	j2 = nil
 }
 
 func TestRepeatBuildWithIgnoreCache(t *testing.T) {
@@ -4090,5 +4124,58 @@ func (r *testExporterRecord) LinkFrom(src CacheExporterRecord, index int, select
 			r.linkMap[s.dgst] = struct{}{}
 			r.links++
 		}
+	}
+}
+
+func TestLoadOntoMergedEdgeSurvivesOwnerDiscard(t *testing.T) {
+	// A job that loads a vertex whose edge was already merged into another
+	// state must keep that owner state, and its inputs, active.
+	t.Parallel()
+	ctx := context.TODO()
+
+	s := NewSolver(SolverOpt{
+		ResolveOpFunc: testOpResolver,
+	})
+	defer s.Close()
+
+	depV0 := vtxConst(1, vtxOpt{name: "depV0"})
+	depV1 := vtxConst(1, vtxOpt{name: "depV1"})
+	v0 := vtxAdd(2, vtxOpt{name: "v0", inputs: []Edge{{Vertex: depV0}}})
+	v1 := vtxAdd(2, vtxOpt{name: "v1", inputs: []Edge{{Vertex: depV1}}})
+
+	j0, err := s.NewJob("job0")
+	require.NoError(t, err)
+	_, err = j0.Build(ctx, Edge{Vertex: v0})
+	require.NoError(t, err)
+
+	// j1's v1 edge merges into v0's state
+	j1, err := s.NewJob("job1")
+	require.NoError(t, err)
+	_, err = j1.Build(ctx, Edge{Vertex: v1})
+	require.NoError(t, err)
+	require.Contains(t, s.actives[v0.Digest()].jobs, j1)
+
+	// j2 loads v1 itself after the merge, so it lands on the merge source
+	j2, err := s.NewJob("job2")
+	require.NoError(t, err)
+	_, err = j2.Build(ctx, Edge{Vertex: v1})
+	require.NoError(t, err)
+
+	require.NoError(t, j0.Discard())
+	require.NoError(t, j1.Discard())
+
+	require.Contains(t, s.actives, v1.Digest())
+	require.Contains(t, s.actives, v0.Digest(), "owner of j2's merged v1 edge was deleted")
+	require.Contains(t, s.actives, depV0.Digest(), "input of the owner of j2's merged v1 edge was deleted")
+
+	// j2 builds on v1 again through a new vertex
+	v2 := vtxSum(1, vtxOpt{name: "v2", inputs: []Edge{{Vertex: v1}}})
+	res, err := j2.Build(ctx, Edge{Vertex: v2})
+	require.NoError(t, err)
+	require.Equal(t, 4, unwrapInt(res))
+
+	require.NoError(t, j2.Discard())
+	for _, v := range []Vertex{v0, v1, v2, depV0, depV1} {
+		require.NotContains(t, s.actives, v.Digest())
 	}
 }

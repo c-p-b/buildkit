@@ -413,6 +413,8 @@ func (lbf *llbBridgeForwarder) Discard() {
 	lbf.mu.Lock()
 	defer lbf.mu.Unlock()
 
+	lbf.discarded = true
+
 	for ctr := range lbf.ctrs {
 		lbf.ReleaseContainer(context.TODO(), &pb.ReleaseContainerRequest{
 			ContainerID: ctr,
@@ -585,6 +587,7 @@ type LLBBridgeForwarder interface {
 
 type llbBridgeForwarder struct {
 	mu            sync.Mutex
+	discarded     bool
 	callCtx       context.Context
 	llbBridge     frontend.FrontendLLBBridge
 	refs          map[string]solver.ResultProxy
@@ -786,6 +789,16 @@ func (lbf *llbBridgeForwarder) Solve(ctx context.Context, req *pb.SolveRequest) 
 	var defaultID string
 
 	lbf.mu.Lock()
+
+	if lbf.discarded {
+		// A solve that finished after Discard has no one to release its refs.
+		lbf.mu.Unlock()
+		res.EachRef(func(r solver.ResultProxy) error {
+			r.Release(context.TODO())
+			return nil
+		})
+		return nil, stack.Enable(status.Error(codes.Unavailable, "gateway forwarder is closing"))
+	}
 
 	if res.Refs != nil {
 		ids := make(map[string]string, len(res.Refs))

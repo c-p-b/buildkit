@@ -158,6 +158,21 @@ func (s *state) getEdge(index Index) *edge {
 	return e
 }
 
+// resolvesTo reports whether s resolves e's index to e itself, following merged
+// edges to their owner.
+func (s *state) resolvesTo(e *edge) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.edges[e.edge.Index]
+	if !ok {
+		return false
+	}
+	for cur.owner != nil {
+		cur = cur.owner
+	}
+	return cur == e
+}
+
 func (s *state) setEdge(index Index, targetEdge *edge, targetState *state) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,6 +245,21 @@ func (s *state) addJobs(srcState *state, memo map[*state]struct{}) {
 	}
 }
 
+// addJobsToOwners adds the jobs of s to the states that own its merged edges,
+// and to their ancestors.
+// requires that Solver.mu is locked and s.mu is locked
+func (s *state) addJobsToOwners() {
+	memo := map[*state]struct{}{s: {}}
+	for _, e := range s.edges {
+		for e.owner != nil {
+			e = e.owner
+			if ownerState, ok := s.solver.actives[e.edge.Vertex.Digest()]; ok {
+				ownerState.addJobs(s, memo)
+			}
+		}
+	}
+}
+
 func (s *state) combinedCacheManager() CacheManager {
 	s.mu.Lock()
 	cms := make([]CacheManager, 0, len(s.cache)+1)
@@ -295,6 +325,9 @@ func (sb *subBuilder) EachValue(ctx context.Context, key string, fn func(interfa
 }
 
 type Job struct {
+	mu            sync.Mutex // protects span, builds, discarded
+	builds        int
+	discarded     bool
 	list          *Solver
 	pr            *progress.MultiReader
 	pw            progress.Writer
@@ -372,19 +405,35 @@ func (jl *Solver) hasOwner(target Edge, owner Edge) bool {
 	return false
 }
 
-func (jl *Solver) setEdge(e Edge, targetEdge *edge) {
+// setEdge makes targetEdge the owner of e's edge and adds the jobs of e's state
+// to targetEdge's state and its ancestors, so those states live as long as any
+// job that can reach them through the merged edge.
+//
+// It changes nothing and returns false when either state is no longer active,
+// or targetEdge is no longer the edge its state resolves for that index. A
+// discarded job's edges can still be dispatched, gain cache keys and be stored
+// in the index again; a job merged into one would be routed through states
+// that were already deleted. Such a target is dropped from the index.
+//
+// The check and the job bookkeeping happen under the same Solver lock that
+// Job.Discard takes, so a discard cannot delete the target in between.
+func (jl *Solver) setEdge(e Edge, targetEdge *edge) bool {
 	jl.mu.RLock()
 	defer jl.mu.RUnlock()
 
 	st, ok := jl.actives[e.Vertex.Digest()]
 	if !ok {
-		return
+		return false
 	}
 
-	// potentially passing nil targetSt is intentional and handled in st.setEdge
-	targetSt := jl.actives[targetEdge.edge.Vertex.Digest()]
+	targetSt, ok := jl.actives[targetEdge.edge.Vertex.Digest()]
+	if !ok || !targetSt.resolvesTo(targetEdge) {
+		targetEdge.index.Release(targetEdge)
+		return false
+	}
 
 	st.setEdge(e.Index, targetEdge, targetSt)
+	return true
 }
 
 func (jl *Solver) getState(e Edge) *state {
@@ -561,6 +610,10 @@ func (jl *Solver) loadUnlocked(ctx context.Context, v, parent Vertex, j *Job, ca
 	if j != nil {
 		if _, ok := st.jobs[j]; !ok {
 			st.jobs[j] = struct{}{}
+			// An edge of st may already be merged into another state. setEdge
+			// only gave the owner the jobs st had at merge time, so give it this
+			// one too, or discarding the owner's jobs deletes states j still uses.
+			st.addJobsToOwners()
 		}
 	} else {
 		dgstTrackerInst.add(dgst, "loadUnlocked-nil-job")
@@ -702,9 +755,17 @@ func (jl *Solver) deleteIfUnreferenced(k digest.Digest, st *state) {
 }
 
 func (j *Job) Build(ctx context.Context, e Edge) (CachedResultWithProvenance, error) {
+	j.mu.Lock()
+	if j.discarded {
+		j.mu.Unlock()
+		return nil, errors.Errorf("build on discarded job %s", j.id)
+	}
+	j.builds++
 	if span := trace.SpanFromContext(ctx); span.SpanContext().IsValid() {
 		j.span = span
 	}
+	j.mu.Unlock()
+	defer j.buildDone()
 
 	v, err := j.list.load(ctx, e.Vertex, nil, j)
 	if err != nil {
@@ -765,7 +826,32 @@ func (j *Job) CloseProgress() {
 	j.pw.Close()
 }
 
+// buildDone finishes a pending Discard when the last running build returns.
+func (j *Job) buildDone() {
+	j.mu.Lock()
+	j.builds--
+	last := j.discarded && j.builds == 0
+	j.mu.Unlock()
+	if last {
+		j.discard()
+	}
+}
+
+// Discard releases the job's states. While builds are still running the states
+// are released when the last one returns, so results that complete after
+// Discard are released with their state.
 func (j *Job) Discard() error {
+	j.mu.Lock()
+	j.discarded = true
+	running := j.builds > 0
+	j.mu.Unlock()
+	if running {
+		return nil
+	}
+	return j.discard()
+}
+
+func (j *Job) discard() error {
 	j.list.mu.Lock()
 	defer j.list.mu.Unlock()
 

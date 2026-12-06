@@ -720,6 +720,14 @@ func (e *edge) recalcCurrentState() {
 // respondToIncoming responds to all incoming requests. completing or
 // updating them when possible
 func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receiver) (edgeStatusType, bool) {
+	// Requests can be canceled concurrently. Decide on one snapshot so a late
+	// cancel cannot finish the last request while outgoing work is active; it
+	// is handled on the next dispatch.
+	canceled := make([]bool, len(incoming))
+	for i, req := range incoming {
+		canceled[i] = req.Request().Canceled
+	}
+
 	// detect the result state for the requests
 	allIncomingCanComplete := true
 	desiredState := e.state
@@ -728,8 +736,8 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 	// check incoming requests
 	// check if all requests can be either answered or canceled
 	if !e.isComplete() {
-		for _, req := range incoming {
-			if !req.Request().Canceled {
+		for i, req := range incoming {
+			if !canceled[i] {
 				allCanceled = false
 				if r := req.Request().Payload.(*edgeRequest); desiredState < r.desiredState {
 					desiredState = r.desiredState
@@ -758,8 +766,8 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 
 		// can close all but one requests
 		var leaveOpen pipe.Sender
-		for _, req := range incoming {
-			if !req.Request().Canceled {
+		for i, req := range incoming {
+			if !canceled[i] {
 				leaveOpen = req
 				break
 			}
@@ -783,13 +791,13 @@ func (e *edge) respondToIncoming(incoming []pipe.Sender, allPipes []pipe.Receive
 	}
 
 	// update incoming based on current state
-	for _, req := range incoming {
+	for i, req := range incoming {
 		r := req.Request().Payload.(*edgeRequest)
-		if req.Request().Canceled {
+		if canceled[i] {
 			e.finishIncoming(req)
 		} else if !e.hasActiveOutgoing && e.state >= r.desiredState {
 			e.finishIncoming(req)
-		} else if !isEqualState(r.currentState, e.edgeState) && !req.Request().Canceled {
+		} else if !isEqualState(r.currentState, e.edgeState) && !canceled[i] {
 			e.updateIncoming(req)
 		}
 	}
@@ -842,13 +850,19 @@ func (e *edge) createInputRequests(desiredState edgeStatusType, f *pipeFactory, 
 		if dep.state < desiredStateDep {
 			addNew := true
 			if dep.req != nil && !dep.req.Status().Completed {
-				if dep.req.Request().(*edgeRequest).desiredState != desiredStateDep {
+				// NewInputRequest answers an input edge it cannot find with a
+				// function request that has no *edgeRequest payload. Leave it to
+				// complete with its error, which fails this edge.
+				depReq, ok := dep.req.Request().(*edgeRequest)
+				if !ok {
+					addNew = false
+				} else if depReq.desiredState != desiredStateDep {
 					if e.debug {
 						bklog.G(context.TODO()).
 							WithField("edge_vertex_name", e.edge.Vertex.Name()).
 							WithField("edge_vertex_digest", e.edge.Vertex.Digest()).
 							WithField("dep_index", dep.index).
-							WithField("dep_req_desired_state", dep.req.Request().(*edgeRequest).desiredState).
+							WithField("dep_req_desired_state", depReq.desiredState).
 							WithField("dep_desired_state", desiredStateDep).
 							WithField("dep_state", dep.state).
 							Debug("cancel input request")
@@ -860,7 +874,7 @@ func (e *edge) createInputRequests(desiredState edgeStatusType, f *pipeFactory, 
 							WithField("edge_vertex_name", e.edge.Vertex.Name()).
 							WithField("edge_vertex_digest", e.edge.Vertex.Digest()).
 							WithField("dep_index", dep.index).
-							WithField("dep_req_desired_state", dep.req.Request().(*edgeRequest).desiredState).
+							WithField("dep_req_desired_state", depReq.desiredState).
 							WithField("dep_desired_state", desiredStateDep).
 							WithField("dep_state", dep.state).
 							Debug("skip input request based on existing request")
