@@ -4202,6 +4202,18 @@ func TestAddJobsMergedInputBackToStart(t *testing.T) {
 		}
 		return j
 	}
+	// Compare job pointers: require.Contains deep-compares Jobs, whose
+	// progress goroutines write to them concurrently.
+	hasJob := func(v Vertex, j *Job) bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		st := s.actives[v.Digest()]
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		_, ok := st.jobs[j]
+		return ok
+	}
+
 	load("existing", owner, bridge)
 	j := load("incoming", src)
 
@@ -4213,12 +4225,12 @@ func TestAddJobsMergedInputBackToStart(t *testing.T) {
 	// Propagating the incoming job walks x -> input -> owner -> x.
 	require.True(t, s.setEdge(Edge{Vertex: src}, s.getEdge(Edge{Vertex: x})))
 	for _, v := range []Vertex{x, input, owner} {
-		require.Contains(t, s.actives[v.Digest()].jobs, j)
+		require.True(t, hasJob(v, j), v.Name())
 	}
 
 	// Loading the original input also walks back to the locked source.
 	late := load("late", input)
 	for _, v := range []Vertex{bridge, owner, x} {
-		require.Contains(t, s.actives[v.Digest()].jobs, late)
+		require.True(t, hasJob(v, late), v.Name())
 	}
 }
