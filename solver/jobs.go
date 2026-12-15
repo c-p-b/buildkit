@@ -142,6 +142,11 @@ func (s *state) builder() *subBuilder {
 func (s *state) getEdge(index Index) *edge {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.getEdgeUnlocked(index)
+}
+
+// getEdgeUnlocked requires s.mu to be held.
+func (s *state) getEdgeUnlocked(index Index) *edge {
 	if e, ok := s.edges[index]; ok {
 		for e.owner != nil {
 			e = e.owner
@@ -191,7 +196,7 @@ func (s *state) setEdge(index Index, targetEdge *edge, targetState *state) {
 	targetEdge.takeOwnership(e)
 
 	if targetState != nil {
-		targetState.addJobs(s, map[*state]struct{}{})
+		targetState.addJobs(s, map[*state]struct{}{s: {}})
 
 		if _, ok := targetState.allPw[s.mpw]; !ok {
 			targetState.mpw.Add(s.mpw)
@@ -210,12 +215,13 @@ func (s *state) addJobs(srcState *state, memo map[*state]struct{}) {
 	}
 	memo[s] = struct{}{}
 
+	// A merged input can lead back to this state. Release its lock before
+	// walking inputs so getEdge can lock it even on a memo hit.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	for j := range srcState.jobs {
 		s.jobs[j] = struct{}{}
 	}
+	s.mu.Unlock()
 
 	for _, inputEdge := range s.vtx.Inputs() {
 		inputState, ok := s.solver.actives[inputEdge.Vertex.Digest()]
@@ -229,7 +235,13 @@ func (s *state) addJobs(srcState *state, memo map[*state]struct{}) {
 
 		// tricky case: if the inputState's edge was *already* merged we should
 		// also add jobs to the merged edge's state
-		mergedInputEdge := inputState.getEdge(inputEdge.Index)
+		var mergedInputEdge *edge
+		if inputState == srcState {
+			// The caller holds the source lock throughout the walk.
+			mergedInputEdge = inputState.getEdgeUnlocked(inputEdge.Index)
+		} else {
+			mergedInputEdge = inputState.getEdge(inputEdge.Index)
+		}
 		if mergedInputEdge == nil || mergedInputEdge.edge.Vertex.Digest() == inputEdge.Vertex.Digest() {
 			// not merged
 			continue
